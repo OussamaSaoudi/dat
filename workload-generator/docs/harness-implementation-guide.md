@@ -234,7 +234,7 @@ fields. `createSql` does not add SQL templates for reads or other write operatio
 
 The write spec has no expected-data artifact of its own. Its own check is **basic**: the replay must succeed and produce the expected number of versions (`finalVersion == commits.size - 1`). The final-state rows are validated by an auto-generated baseline read spec named `latest` (`specs/<name>_latest.json` with rows under `expected/<name>_latest/expected_data/`), and per-version protocol/metadata by the snapshot spec(s).
 
-Because a write spec is replayed (not byte-compared), comparison is **portable**: rows-only data checks, capability-based protocol comparison (your table may use explicit table features where Spark used legacy versions), and column-mapping-normalized schema. A write spec's presence makes its whole directory *write-derived*: replay it into a fresh table once, then validate every read/snapshot spec in that directory (including the baseline `latest` read) against the replay (portably), rather than against a captured `delta/` directory.
+Write validation replays the recipe once in a fresh table. Check companion assertions against the replay using rows-only data checks, capability-based protocol comparison and column-mapping-normalized schema. `validateSpec` on an individual read or snapshot checks the captured table independently of the write.
 
 ### CDF Specs
 

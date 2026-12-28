@@ -354,7 +354,7 @@ These are the raw Delta protocol and metadata JSON structures — not simplified
 
 Tests Delta *writer* implementations: a portable, engine-agnostic recipe of `commits` to replay into a fresh table.
 
-It is **just another spec** — it lives at `specs/<name>_write.json` and dispatches by `type`. Its presence makes the whole directory *write-derived*: every read/snapshot spec there is validated against the table replayed from the write spec (not the captured `delta/` table). No per-spec pointer is needed; the decision is per directory.
+The recipe lives at `specs/<name>_write.json`. Validating the directory or selecting the write with `validateSpec` checks all companion assertions against the replay. Selecting a read or snapshot individually with `validateSpec` checks the captured `delta/` table, even when a write is present.
 
 The write spec's own validation is **basic**: the replay must succeed and the final version must equal `commits.size - 1` (each commit advances the table by exactly one version). It carries no expected-rows artifact of its own. The final-state rows are checked by an auto-generated baseline `latest` read spec (see [Expected Data](#expected-data-1) below); per-version protocol/metadata by the snapshot spec(s).
 
