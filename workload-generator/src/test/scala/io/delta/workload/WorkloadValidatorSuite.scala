@@ -125,6 +125,26 @@ class WorkloadValidatorSuite extends AnyFunSuite with BeforeAndAfterAll with Wor
       s"expected >= 3 specs (write + read + snapshot), got ${result.passed}")
   }
 
+  test("a standalone spec checks the frozen table even when its sibling write replays") {
+    val directory = Files.createTempDirectory(warehouseDir, "standalone")
+    val specs = Files.createDirectory(directory.resolve("specs"))
+    val write = specs.resolve("write.json")
+    val read = specs.resolve("rows.json")
+    val rows = spark.range(2)
+    rows.write.parquet(directory.resolve("input").toString)
+    rows.write.parquet(directory.resolve("expected/rows/expected_data").toString)
+    spark.range(2, 4).write.format("delta").save(directory.resolve("delta").toString)
+    JsonUtil.writeSpec(write, WriteSpec(Seq(CreateTableCommit(rows.schema),
+      InsertCommit(Some(Seq("input"))))))
+    JsonUtil.writeSpec(read, ReadSpec(ReadQuery(), Succeeded(ReadResult(2, 0, 0))))
+    WorkloadValidator.validateSpec(spark, write)
+    assert(intercept[RuntimeException](WorkloadValidator.validateSpec(spark, read))
+      .getMessage.contains("row-level mismatch"))
+    JsonUtil.writeSpec(write, WriteSpec(Seq.empty))
+    assert(intercept[IllegalArgumentException](WorkloadValidator.validateSpec(spark, write))
+      .getMessage.contains("Empty write spec"))
+  }
+
   test("write replay executes the supplied creation SQL") {
     val testDir = Files.createDirectory(outputDir.resolve("sql_replay"))
     val specPath = testDir.resolve("create_write.json")

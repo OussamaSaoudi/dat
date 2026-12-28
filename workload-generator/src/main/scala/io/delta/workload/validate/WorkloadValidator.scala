@@ -64,6 +64,20 @@ case class ValidationResult(outcomes: Seq[SpecOutcome]) {
  */
 object WorkloadValidator {
 
+  /** A standalone assertion checks the frozen table. A write replays with all its companions. */
+  def validateSpec(spark: SparkSession, file: Path): Unit = {
+    val dir = file.getParent.getParent
+    val result = JsonUtil.readSpec(file) match {
+      case write: WriteSpec =>
+        require(write.commits.nonEmpty, s"Empty write spec: $file")
+        val files = listSpecs(dir.resolve("specs"))
+        require(files.contains(file) && files.size > 1, s"Write spec has no companion assertions: $file")
+        validateFiles(spark, dir, files)
+      case _ => validateFiles(spark, dir, Seq(file))
+    }
+    require(result.success, result.errors.mkString("\n"))
+  }
+
   def validateAll(spark: SparkSession, workloadRoot: Path): ValidationResult = {
     require(Files.isDirectory(workloadRoot), s"Not a directory: $workloadRoot")
     val testDirs = listChildren(workloadRoot).filter(Files.isDirectory(_))
@@ -88,6 +102,10 @@ object WorkloadValidator {
   def validateTestDir(spark: SparkSession, testDir: Path): ValidationResult = {
     val specsDir = testDir.resolve("specs")
     if (!Files.isDirectory(specsDir)) return ValidationResult(Seq.empty)
+    validateFiles(spark, testDir, listSpecs(specsDir))
+  }
+
+  private def validateFiles(spark: SparkSession, testDir: Path, files: Seq[Path]): ValidationResult = {
     val deltaTable = testDir.resolve("delta")
 
     val outcomes = mutable.ArrayBuffer[SpecOutcome]()
@@ -97,29 +115,25 @@ object WorkloadValidator {
       val td = Files.createTempDirectory("wl_replay")
       tempDirs += td
       val table = td.resolve("replay_table")
-      WriteReplay.replayInto(spark, testDir, specsDir.resolve(writeSpecName), table)
+      WriteReplay.replayInto(spark, testDir, testDir.resolve("specs").resolve(writeSpecName), table)
       table
     })
 
     // Parse each spec once into the sealed Spec ADT and dispatch by matching on it.
-    val parsed = listSpecs(specsDir).flatMap { f =>
+    val parsed = files.flatMap { f =>
       val id = s"${testDir.getFileName}/${f.getFileName.toString.stripSuffix(".json")}"
       try Some(f -> JsonUtil.readSpec(f))
-      catch { case e: Throwable => outcomes += SpecFailed(id, e.toString); None }
+      catch { case NonFatal(e) => outcomes += SpecFailed(id, e.toString); None }
     }
 
     // Captured-vs-replayed is decided per directory, not per spec: if a write spec is present, every
     // read/snapshot spec validates against the table replayed from it (leniently, since a replay
     // mints fresh per-table ids); otherwise against the captured `delta/` table (exactly).
-    val writeSpecFile = parsed.collectFirst { case (f, _: WriteSpec) => f }
+    val writes = parsed.collect { case (f, _: WriteSpec) => f }
+    require(writes.size <= 1, s"Multiple write specs in $testDir")
+    val writeSpecFile = writes.headOption
     val writeDerived = writeSpecFile.isDefined
     def queryTarget: Path = writeSpecFile.map(wf => replayOf(wf.getFileName.toString)).getOrElse(deltaTable)
-
-    if (writeDerived) {
-      parsed.collect { case (_, s: CheckpointSpec) => s.version }.distinct.foreach { v =>
-        DeltaHarness.get.openLog(spark, queryTarget.toString).checkpoint(v)
-      }
-    }
 
     // Validate one spec to a single outcome. Read-only specs (no write spec in the dir) validate
     // against the captured `delta/` table exactly; its absence means the corpus is incomplete.
@@ -161,11 +175,16 @@ object WorkloadValidator {
             SpecPassed(id)
           } else readOnly(t => CrcCapture.validateFromSpec(spark, t, specFile))
       } catch {
-        case e: Throwable => SpecFailed(id, e.toString)
+        case NonFatal(e) => SpecFailed(id, e.toString)
       }
     }
 
     try {
+      if (writeDerived) {
+        parsed.collect { case (_, s: CheckpointSpec) => s.version }.distinct.foreach { v =>
+          DeltaHarness.get.openLog(spark, queryTarget.toString).checkpoint(v)
+        }
+      }
       outcomes ++= parsed.map { case (f, spec) => validateOne(f, spec) }
     } finally tempDirs.foreach(td => try FileUtils.deleteDirectory(td.toFile) catch { case NonFatal(_) => })
     ValidationResult(outcomes.toSeq)
