@@ -64,7 +64,7 @@ object SnapshotResolver {
       columns: Option[Seq[String]]): DataFrame = {
     var result = df
     predicate.foreach(p => result = result.filter(p))
-    columns.foreach(cols => result = result.select(cols.map(columnRef): _*))
+    columns.filter(_.nonEmpty).foreach(cols => result = result.select(cols.map(columnRef): _*))
     result
   }
 
@@ -93,7 +93,8 @@ object SnapshotResolver {
       version: Option[Long],
       timestamp: Option[String]): ResolvedSnapshot = {
     (version, timestamp) match {
-      case (Some(v), _) => log.getSnapshotAt(v)
+      case (Some(_), Some(_)) => throw new IllegalArgumentException("Specify version or timestamp, not both")
+      case (Some(v), None) => log.getSnapshotAt(v)
       case (_, Some(ts)) =>
         val tsValue = java.sql.Timestamp.valueOf(ts)
         val histDf = spark.sql(s"DESCRIBE HISTORY delta.`$tablePath`")

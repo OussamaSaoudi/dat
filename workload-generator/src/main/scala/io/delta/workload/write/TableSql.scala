@@ -51,8 +51,12 @@ private[workload] object TableSql {
   private def createTablePrefix(ref: String, orReplace: Boolean = false): String =
     s"CREATE ${if (orReplace) "OR REPLACE " else ""}TABLE $ref"
 
-  private def partitionedBy(columns: Seq[String]): String =
-    if (columns.nonEmpty) s" PARTITIONED BY (${columns.mkString(", ")})" else ""
+  def identifier(name: String): String = s"`${name.replace("`", "``")}`"
+
+  private def partitionedBy(columns: Seq[String]): String = {
+    val names = columns.map(name => if (name.matches("[a-zA-Z_][a-zA-Z_0-9]*")) name else identifier(name))
+    if (names.nonEmpty) s" PARTITIONED BY (${names.mkString(", ")})" else ""
+  }
 
   private def tblProperties(properties: Map[String, String]): String =
     if (properties.nonEmpty) {

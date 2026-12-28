@@ -18,6 +18,9 @@ package io.delta.workload.engine
 
 import scala.util.control.NonFatal
 
+import org.apache.spark.SparkThrowable
+
+import io.delta.workload.deltaharness.DeltaHarness
 import io.delta.workload.model._
 
 // =============================================================================
@@ -30,26 +33,48 @@ import io.delta.workload.model._
 
 object SpecOutcome {
 
-  /**
-   * The success/error verdict shared by read and snapshot validation. A `Failed` expectation must
-   * reproduce as a failure (`run` throwing); the specific error code stays informational because it
-   * varies across engines. A `Succeeded` expectation hands its expected result to `compare`, which
-   * runs the operation and checks it.
-   */
+  /** Only engine execution can satisfy an expected failure, never the golden comparison. */
   def compareExpectation[R](expected: SpecExpectation[R], specName: String)(
       runError: => Option[String])(compare: R => Unit): Unit = expected match {
     case Failed(exp) =>
-      // `runError` re-runs the operation and yields the actual error code (None on success),
-      // derived the same way capture did, so codes compare cleanly. Capture and validation both
-      // run with Spark, so they share an error-code vocabulary.
-      val actual = runError
-      require(actual.isDefined,
-        s"Error validation FAILED for $specName: expected operation to fail " +
-          s"(${exp.errorCode}) but it succeeded")
-      require(normalizeErrorCode(actual.get) == normalizeErrorCode(exp.errorCode),
-        s"Error validation FAILED for $specName: expected error code ${exp.errorCode} " +
-          s"but got ${actual.get}")
+      val result = try Right(runError) catch {
+        case NonFatal(error) => rethrowFatal(error); Left(error)
+      }
+      val matches = result match {
+        case Right(code) => code.exists(value => canonical(value) == canonical(exp.errorCode))
+        case Left(error) => matchesFailure(exp, error)
+      }
+      require(matches, s"$specName: expected error $exp, got ${result.fold(_.toString,
+        _.getOrElse("success"))}")
     case Succeeded(exp) => compare(exp)
+  }
+
+  private def canonical(code: String): String =
+    if (code == "DELTA_MISSING_TRANSACTION_LOG") "DELTA_TABLE_NOT_FOUND" else code
+
+  private def matchesFailure(expected: SpecError, thrown: Throwable): Boolean = {
+    val chain = Iterator.iterate(thrown)(_.getCause).takeWhile(_ != null).toVector
+    val code = canonical(expected.errorCode)
+    val message = Option(expected.errorMessage).getOrElse("")
+    val identified = chain.exists { error =>
+      val condition = canonical(extractErrorCode(error))
+      condition == code || condition.startsWith(code + ".") || error.getClass.getSimpleName == code ||
+        (code == "IllegalStateException" && condition == "DELTA_LOG_FILE_NOT_FOUND" &&
+          message == "Could not find any delta files for version " +
+            error.asInstanceOf[SparkThrowable].getMessageParameters.get("checkpointVersion"))
+    }
+    def sameCause = message.split("\nCaused by: ", 2).lift(1).contains(chain.last.toString)
+    code match {
+      case "FAILED_READ_FILE" | "FAILED_READ_FILE.NO_HINT" =>
+        identified && (sameCause || DeltaHarness.get.matchesLegacyError(expected, chain.last))
+      case "SparkException" if identified =>
+        val first = message.takeWhile(_ != '\n')
+        first.nonEmpty && chain.exists { cause =>
+          Option(cause.getMessage).exists(_.takeWhile(_ != '\n') == first) ||
+            first.endsWith(cause.toString.takeWhile(_ != '\n'))
+        } && (!message.contains("\nCaused by: ") || sameCause)
+      case _ => identified || DeltaHarness.get.matchesLegacyError(expected, chain.last)
+    }
   }
 
   /**

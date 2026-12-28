@@ -23,6 +23,17 @@ import io.delta.workload.model._
 /** Unit tests for the spec-outcome machinery (no Spark): capture/assert/error-code helpers. */
 class SpecOutcomeSuite extends AnyFunSuite {
 
+  test("a captured Spark wrapper must reproduce its entire root cause") {
+    val cause = new IllegalArgumentException("one\ntwo")
+    val wrapper = new org.apache.spark.SparkException("wrapper", cause)
+    def check(message: String): Unit =
+      SpecOutcome.compareExpectation(Failed(SpecError("SparkException", message)), "wrapped") {
+        throw wrapper
+      }(_ => fail("expected failure"))
+    check(s"wrapper\nCaused by: $cause")
+    intercept[IllegalArgumentException](check("wrapper\nCaused by: java.lang.IllegalArgumentException: one"))
+  }
+
   test("captureExpectation: returns the body's outcome (success or domain failure) verbatim") {
     assert(SpecOutcome.captureExpectation(Succeeded(ReadResult(1, 1, 0))) ==
       Succeeded(ReadResult(1, 1, 0)))

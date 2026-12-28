@@ -150,11 +150,10 @@ object WorkloadGenerator {
     }
 
     for (crc <- ts.crcSpecs) {
-      CrcCapture.capture(spark, dirName, destTablePath, specsDir,
-        version = crc.version, name = crc.name).foreach { p =>
-        totalSpecCount += 1
-        checkAssertion(crc, p)
-      }
+      val specPath = CrcCapture.capture(spark, dirName, destTablePath, specsDir,
+        version = crc.version, name = crc.name)
+      totalSpecCount += 1
+      checkAssertion(crc, specPath)
     }
 
     // table_info.json. An intentionally-mutated table (corruption / deleted-log tests) may be

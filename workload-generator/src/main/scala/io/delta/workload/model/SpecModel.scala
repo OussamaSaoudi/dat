@@ -32,7 +32,9 @@ case class SpecError(errorCode: String, errorMessage: String)
 
 /** Read success outcome. */
 @JsonPropertyOrder(Array("rowCount", "fileCount", "filesSkipped"))
-case class ReadResult(rowCount: Long, fileCount: Int, filesSkipped: Long)
+case class ReadResult(
+    @JsonProperty(required = true) @JsonSetter(nulls = Nulls.FAIL) rowCount: Long,
+    fileCount: Int, filesSkipped: Long)
 
 /**
  * Typed on-disk metadata for a snapshot expectation. `schemaString` is the Delta schema JSON string
@@ -69,7 +71,7 @@ case class SnapshotResult(
     domainMetadata: Option[Seq[AddDomainMetadata]] = None)
 
 /** Change Data Feed success data. */
-case class CdfExpected(rowCount: Long)
+case class CdfExpected(@JsonProperty(required = true) @JsonSetter(nulls = Nulls.FAIL) rowCount: Long)
 
 // =============================================================================
 // Shared read/snapshot query types
@@ -107,11 +109,28 @@ case class SnapshotQuery(
 @JsonSubTypes(Array(
   new JsonSubTypes.Type(value = classOf[ReadSpec], name = "read"),
   new JsonSubTypes.Type(value = classOf[SnapshotSpec], name = "snapshot"),
+  new JsonSubTypes.Type(value = classOf[SnapshotSpec], name = "snapshotConstruction"),
+  new JsonSubTypes.Type(value = classOf[SnapshotSpec], name = "snapshot_construction"),
+  new JsonSubTypes.Type(value = classOf[ActionSpec], name = "txn"),
+  new JsonSubTypes.Type(value = classOf[ActionSpec], name = "domain_metadata"),
   new JsonSubTypes.Type(value = classOf[WriteSpec], name = "write"),
   new JsonSubTypes.Type(value = classOf[CdfSpec], name = "cdf"),
   new JsonSubTypes.Type(value = classOf[CheckpointSpec], name = "checkpoint"),
   new JsonSubTypes.Type(value = classOf[CrcSpec], name = "crc")))
 sealed trait Spec { def `type`: String }
+
+sealed trait ActionResult
+case class TransactionResult(
+    appId: String,
+    @JsonProperty(required = true) @JsonSetter(nulls = Nulls.FAIL) txnVersion: Long,
+    lastUpdated: Option[Long]) extends ActionResult
+case class DomainResult(
+    domain: String, configuration: String,
+    @JsonProperty(required = true) @JsonSetter(nulls = Nulls.FAIL) removed: Boolean) extends ActionResult
+
+@JsonDeserialize(using = classOf[io.delta.workload.json.ActionSpecDeserializer])
+case class ActionSpec(`type`: String, query: SnapshotQuery, expectation: SpecExpectation[ActionResult])
+    extends Spec
 
 @JsonSerialize(using = classOf[ReadSpecSerializer])
 @JsonDeserialize(using = classOf[ReadSpecDeserializer])
@@ -148,12 +167,14 @@ case class CdfSpec(
 }
 
 @JsonPropertyOrder(Array("type", "version"))
-case class CheckpointSpec(version: Long) extends Spec {
+case class CheckpointSpec(@JsonProperty(required = true) @JsonSetter(nulls = Nulls.FAIL) version: Long)
+    extends Spec {
   val `type`: String = "checkpoint"
 }
 
 @JsonPropertyOrder(Array("type", "version"))
-case class CrcSpec(version: Long) extends Spec {
+case class CrcSpec(@JsonProperty(required = true) @JsonSetter(nulls = Nulls.FAIL) version: Long)
+    extends Spec {
   val `type`: String = "crc"
 }
 

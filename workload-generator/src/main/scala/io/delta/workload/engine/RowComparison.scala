@@ -16,9 +16,12 @@
 
 package io.delta.workload.engine
 
+import java.net.URI
+import java.nio.file.{Files, Path}
+
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.functions._
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, NullType, StringType, StructType}
 
 // =============================================================================
 // Row equality
@@ -28,6 +31,45 @@ import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, Str
 // =============================================================================
 
 object RowComparison {
+
+  private[workload] def validateGolden(
+      actual: DataFrame, expectedDir: Path, specName: String, rowCount: Long,
+      columns: Option[Seq[String]], cdf: Boolean = false): Unit = {
+    val count = actual.rdd.count()
+    require(count == rowCount, s"$specName: expected $rowCount rows, got $count")
+    val data = expectedDir.resolve("expected_data")
+    if (Files.isDirectory(data)) {
+      val golden = actual.sparkSession.read.parquet(data.toString)
+      val comparable = if (cdf && !golden.columns.contains("_commit_timestamp")) {
+        actual.drop("_commit_timestamp")
+      } else actual
+      def normalize(frame: DataFrame): DataFrame = {
+        val schema = withoutVoid(frame.schema)
+        val projected = if (schema == frame.schema) frame else frame.to(schema)
+        columns.getOrElse(Nil).indexOf("_metadata.file_path") match {
+          case -1 => projected
+          case index =>
+            val root = expectedDir.toAbsolutePath.getParent.getParent.getParent.toUri.toString.stripSuffix("/")
+            val normalizePath = udf { text: String =>
+              val uri = new URI(text.replace("{{DAT_CORPUS_ROOT}}", root))
+              new URI(uri.getScheme, null, uri.getPath, null).toString
+            }
+            val name = frame.columns(index)
+            projected.withColumn(name, normalizePath(SnapshotResolver.columnRef(name)))
+        }
+      }
+      assertRowsEqual(normalize(golden), normalize(comparable), specName)
+    } else require(Files.isRegularFile(expectedDir.resolve(".count-only")),
+      s"Missing DAT row goldens: $data")
+  }
+
+  private def withoutVoid(schema: StructType): StructType =
+    StructType(schema.fields.filterNot(_.dataType == NullType).map { field =>
+      field.dataType match {
+        case nested: StructType => field.copy(dataType = withoutVoid(nested))
+        case _ => field
+      }
+    })
 
   /**
    * Assert `expected` and `actual` hold the same bag of rows, type-exactly. Column names and types
@@ -80,7 +122,8 @@ object RowComparison {
       array_sort(map_entries(transform_values(c, (_, v) => canonicalizeCol(v, mt.valueType))))
     case at: ArrayType => transform(c, x => canonicalizeCol(x, at.elementType))
     case st: StructType =>
-      struct(st.fields.map(f => canonicalizeCol(c.getField(f.name), f.dataType).as(f.name)): _*)
+      when(c.isNotNull,
+        struct(st.fields.map(f => canonicalizeCol(c.getField(f.name), f.dataType).as(f.name)): _*))
     // Casting to string renders variant as JSON with object fields in alphabetical order, so
     // logically equal variants compare equal even when their stored bytes differ by key order.
     case dt if dt.typeName == "variant" =>
