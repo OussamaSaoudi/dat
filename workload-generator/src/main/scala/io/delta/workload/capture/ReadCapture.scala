@@ -115,39 +115,54 @@ object ReadCapture {
     val specName = specPath.getFileName.toString.stripSuffix(".json")
     val harness = DeltaHarness.get
 
-    def reader = SnapshotResolver.applyFilters(
-      SnapshotResolver.buildDeltaReader(spark, tablePath, spec.query.version, spec.query.timestamp),
-      spec.query.predicate, spec.query.columns)
     SpecOutcome.compareExpectation(spec.expectation, specName) {
-      val log = harness.openLog(spark, tablePath.toString)
-      SnapshotResolver.resolveSnapshot(spark, log, tablePath.toString,
-        spec.query.version, spec.query.timestamp).snapshot
-      reader.rdd.count()
-      None
-    } { expected =>
-      val rereadDf = reader
-      RowComparison.validateGolden(rereadDf, expectedDir, specName, expected.rowCount,
-        spec.query.columns)
-
-      if (checkMetadata) {
-        val expectedMetaPath = expectedDir.resolve("expected_metadata")
-        require(Files.exists(expectedMetaPath),
-          s"Validation FAILED for $specName: expected_metadata is missing")
+      // error spec: force a full scan via a `noop` write. `count()` alone is answered from the Delta
+      // log's stats without touching parquet, so corrupt-file specs would spuriously succeed. The
+      // thrown error's code is returned for comparison; None means it succeeded.
+      SpecOutcome.runErrorCode {
         val log = harness.openLog(spark, tablePath.toString)
-        val snapshot = SnapshotResolver.resolveSnapshot(
-          spark, log, tablePath.toString, spec.query.version, spec.query.timestamp)
-        val inputFilePaths = rereadDf.inputFiles.map(_.split("/").last).toSet
-        val allAddFiles = snapshot.allFiles.select("path", "json").collect()
-        val rereadAddFilesJson = allAddFiles
-          .filter(r => inputFilePaths.contains(r.getString(0).split("/").last))
-          .map(_.getString(1)).toSeq.sorted
-
-        val written = spark.read.schema("action STRING").parquet(expectedMetaPath.toString)
-          .collect().map(_.getString(0)).sorted
-        require(written.sameElements(rereadAddFilesJson),
-          s"Metadata validation FAILED for $specName: captured ${written.length} scanned files, " +
-            s"re-derived ${rereadAddFilesJson.length} (mismatch in which AddFiles the scan touched)")
+        SnapshotResolver.resolveSnapshot(spark, log, tablePath.toString, spec.query.version, spec.query.timestamp)
+        SnapshotResolver.applyFilters(
+          SnapshotResolver.buildDeltaReader(spark, tablePath, spec.query.version, spec.query.timestamp),
+          spec.query.predicate, spec.query.columns)
+          .write.format("noop").mode("overwrite").save()
+        None
       }
+    } { _ => // success: validate the rows (and, unless write-derived, the scanned files)
+      val rereadDf = SnapshotResolver.applyFilters(
+        SnapshotResolver.buildDeltaReader(spark, tablePath, spec.query.version, spec.query.timestamp),
+        spec.query.predicate, spec.query.columns)
+
+      val expectedDataPath = expectedDir.resolve("expected_data")
+      require(Files.exists(expectedDataPath),
+        s"Validation FAILED for $specName: expected_data is missing")
+      RowComparison.assertRowsEqual(
+        spark.read.parquet(expectedDataPath.toString), rereadDf, specName)
+
+      // checkMetadata is false only for write-derived specs: a replayed table has different
+      // physical files than capture, so its scanned-file set cannot match by construction.
+      if (checkMetadata) {
+          val expectedMetaPath = expectedDir.resolve("expected_metadata")
+          require(Files.exists(expectedMetaPath),
+            s"Validation FAILED for $specName: expected_metadata is missing")
+          // Re-derive which AddFiles the current scan would touch, so we can
+          // compare against what was captured at generation time.
+          val harness = DeltaHarness.get
+          val log = harness.openLog(spark, tablePath.toString)
+          val snapshot = SnapshotResolver.resolveSnapshot(
+            spark, log, tablePath.toString, spec.query.version, spec.query.timestamp)
+          val inputFilePaths = rereadDf.inputFiles.map(_.split("/").last).toSet
+          val allAddFiles = snapshot.allFiles.select("path", "json").collect()
+          val rereadAddFilesJson = allAddFiles
+            .filter(r => inputFilePaths.contains(r.getString(0).split("/").last))
+            .map(_.getString(1)).toSeq.sorted
+
+          val written = spark.read.schema("action STRING").parquet(expectedMetaPath.toString)
+            .collect().map(_.getString(0)).sorted
+          require(written.sameElements(rereadAddFilesJson),
+            s"Metadata validation FAILED for $specName: captured ${written.length} scanned files, " +
+              s"re-derived ${rereadAddFilesJson.length} (mismatch in which AddFiles the scan touched)")
+        }
     }
   }
 }

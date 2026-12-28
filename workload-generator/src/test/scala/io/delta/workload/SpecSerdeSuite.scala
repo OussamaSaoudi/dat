@@ -94,18 +94,6 @@ class SpecSerdeSuite extends AnyFunSuite {
     }
   }
 
-  test("incomplete assertions cannot silently target zero rows, version zero or an active domain") {
-    Seq(
-      """{"type":"read","expected":{}}""",
-      """{"type":"cdf","expected":{"rowCount":null}}""",
-      """{"type":"txn","expected":{"appId":"sync"}}""",
-      """{"type":"domain_metadata","expected":{"domain":"d","configuration":"{}"}}""",
-      """{"type":"checkpoint"}""",
-      """{"type":"crc"}""").foreach { text =>
-      withClue(text) { intercept[Exception](mapper.readValue(text, classOf[Spec])) }
-    }
-  }
-
   test("NON_ABSENT: an empty query omits all time-travel/predicate/columns fields") {
     val n = tree(ReadSpec(ReadQuery(), Succeeded(ReadResult(0, 0, 0))))
     assert(!n.has("version") && !n.has("timestamp") && !n.has("predicate") && !n.has("columns"))
@@ -139,11 +127,10 @@ class SpecSerdeSuite extends AnyFunSuite {
       val manifest = root.resolve("case/.dat-paths.json")
       Files.writeString(manifest, "[\"metadata.json\"]")
       JsonUtil.writeSpec(path, ReadSpec(ReadQuery(), outcome))
-      val captured = mapper.readValue(path.toFile, classOf[ReadSpec])
+      val captured = JsonUtil.readSpecAs(path, classOf[ReadSpec])
       val message = cause.toString.replace(root.resolve("case").toString, "{{DAT_CORPUS_PATH}}")
       assert(captured.expectation ==
         Failed(SpecError("SparkException", s"file wrapper\nCaused by: $message")))
-      assert(JsonUtil.readSpecAs(path, classOf[ReadSpec]).expectation == outcome)
       assert(mapper.readValue(Files.readAllBytes(manifest), classOf[Array[String]]).toSeq ==
         Seq("metadata.json", "specs/read.json"))
       JsonUtil.writeSpec(path, ReadSpec(ReadQuery(), outcome))

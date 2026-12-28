@@ -30,7 +30,6 @@ import org.apache.spark.sql.SparkSession
 
 import io.delta.workload.capture.{CdfCapture, CheckpointCapture, CrcCapture, ReadCapture, SnapshotCapture}
 import io.delta.workload.deltaharness.DeltaHarness
-import io.delta.workload.engine.{SpecOutcome => EngineOutcome}
 import io.delta.workload.json.JsonUtil
 import io.delta.workload.model._
 import io.delta.workload.write.WriteReplay
@@ -65,57 +64,6 @@ case class ValidationResult(outcomes: Seq[SpecOutcome]) {
  */
 object WorkloadValidator {
 
-  /** Check a frozen assertion, or replay a single write and check its siblings on that replay. */
-  def validateSpec(spark: SparkSession, specFile: Path): Unit = {
-    JsonUtil.readSpec(specFile) match {
-      case _: WriteSpec =>
-        val assertions = listSpecs(specFile.getParent).filterNot(_ == specFile)
-          .map(file => file -> JsonUtil.readSpec(file))
-        require(assertions.nonEmpty, s"Write spec has no companion assertions: $specFile")
-        withReplay(spark, specFile) { table =>
-          checkpointFirst(assertions).foreach { case (file, spec) =>
-            validateAssertion(spark, file, spec, table,
-              replay = true, checkMetadata = false)
-          }
-        }
-      case assertion =>
-        val table = specFile.getParent.getParent.resolve("delta")
-        validateAssertion(spark, specFile, assertion, table, replay = false, checkMetadata = false)
-    }
-  }
-
-  // Companion reads must see the checkpoints even when their filenames sort first.
-  private def checkpointFirst(specs: Seq[(Path, Spec)]): Seq[(Path, Spec)] =
-    specs.sortBy { case (_, spec) => !spec.isInstanceOf[CheckpointSpec] }
-
-  private def withReplay[T](spark: SparkSession, spec: Path)(check: Path => T): T = {
-    val scratch = Files.createTempDirectory("wl_replay")
-    val table = scratch.resolve("delta")
-    try {
-      WriteReplay.replayInto(spark, spec.getParent.getParent, spec, table)
-      check(table)
-    } finally FileUtils.deleteDirectory(scratch.toFile)
-  }
-
-  private def validateAssertion(
-      spark: SparkSession, file: Path, spec: Spec, table: Path, replay: Boolean,
-      checkMetadata: Boolean): Unit = {
-    require(Files.isDirectory(table), s"no captured table at $table")
-    def expected = file.getParent.getParent.resolve("expected")
-      .resolve(file.getFileName.toString.stripSuffix(".json"))
-    spec match {
-      case _: ReadSpec => ReadCapture.validateFromSpec(spark, table, expected, file, checkMetadata)
-      case _: CdfSpec => CdfCapture.validateFromSpec(spark, table, expected, file)
-      case _: SnapshotSpec => SnapshotCapture.validateFromSpec(spark, table, file, replay)
-      case action: ActionSpec => SnapshotCapture.validateAction(spark, table, action, replay)
-      case checkpoint: CheckpointSpec =>
-        if (replay) DeltaHarness.get.openLog(spark, table.toString).checkpoint(checkpoint.version)
-        CheckpointCapture.validateFromSpec(spark, table, file)
-      case _: CrcSpec => CrcCapture.validateFromSpec(spark, table, file)
-      case _: WriteSpec => throw new IllegalArgumentException(s"Unexpected write assertion: $file")
-    }
-  }
-
   def validateAll(spark: SparkSession, workloadRoot: Path): ValidationResult = {
     require(Files.isDirectory(workloadRoot), s"Not a directory: $workloadRoot")
     val testDirs = listChildren(workloadRoot).filter(Files.isDirectory(_))
@@ -143,31 +91,83 @@ object WorkloadValidator {
     val deltaTable = testDir.resolve("delta")
 
     val outcomes = mutable.ArrayBuffer[SpecOutcome]()
-    def id(file: Path): String =
-      s"${testDir.getFileName}/${file.getFileName.toString.stripSuffix(".json")}"
-    def attempt[T](file: Path)(run: => T): Option[T] = try Some(run) catch {
-      case NonFatal(error) =>
-        EngineOutcome.rethrowFatal(error)
-        outcomes += SpecFailed(id(file), error.toString)
-        None
+    val replays = mutable.Map[String, Path]() // write-spec file name -> replayed table path
+    val tempDirs = mutable.ArrayBuffer[Path]()
+    def replayOf(writeSpecName: String): Path = replays.getOrElseUpdate(writeSpecName, {
+      val td = Files.createTempDirectory("wl_replay")
+      tempDirs += td
+      val table = td.resolve("replay_table")
+      WriteReplay.replayInto(spark, testDir, specsDir.resolve(writeSpecName), table)
+      table
+    })
+
+    // Parse each spec once into the sealed Spec ADT and dispatch by matching on it.
+    val parsed = listSpecs(specsDir).flatMap { f =>
+      val id = s"${testDir.getFileName}/${f.getFileName.toString.stripSuffix(".json")}"
+      try Some(f -> JsonUtil.readSpec(f))
+      catch { case e: Throwable => outcomes += SpecFailed(id, e.toString); None }
     }
-    val parsed = listSpecs(specsDir).flatMap(file => attempt(file)(file -> JsonUtil.readSpec(file)))
-    val (writes, assertions) = parsed.partition(_._2.isInstanceOf[WriteSpec])
-    def check(table: Path): Unit = checkpointFirst(assertions).foreach { case (file, spec) =>
-      attempt(file) {
-        validateAssertion(spark, file, spec, table, writes.nonEmpty, checkMetadata = writes.isEmpty)
-        outcomes += SpecPassed(id(file))
+
+    // Captured-vs-replayed is decided per directory, not per spec: if a write spec is present, every
+    // read/snapshot spec validates against the table replayed from it (leniently, since a replay
+    // mints fresh per-table ids); otherwise against the captured `delta/` table (exactly).
+    val writeSpecFile = parsed.collectFirst { case (f, _: WriteSpec) => f }
+    val writeDerived = writeSpecFile.isDefined
+    def queryTarget: Path = writeSpecFile.map(wf => replayOf(wf.getFileName.toString)).getOrElse(deltaTable)
+
+    if (writeDerived) {
+      parsed.collect { case (_, s: CheckpointSpec) => s.version }.distinct.foreach { v =>
+        DeltaHarness.get.openLog(spark, queryTarget.toString).checkpoint(v)
       }
     }
-    if (writes.isEmpty) check(deltaTable)
-    else writes.foreach { case (file, _) =>
-      attempt(file) {
-        require(writes.size == 1, s"Multiple write specs in $specsDir")
-        require(assertions.nonEmpty, s"Write spec has no companion assertions: $file")
-        withReplay(spark, file)(check)
-        outcomes += SpecPassed(id(file))
+
+    // Validate one spec to a single outcome. Read-only specs (no write spec in the dir) validate
+    // against the captured `delta/` table exactly; its absence means the corpus is incomplete.
+    def validateOne(specFile: Path, spec: Spec): SpecOutcome = {
+      val bare = specFile.getFileName.toString.stripSuffix(".json")
+      val id = s"${testDir.getFileName}/$bare"
+      def readOnly(validate: Path => Unit): SpecOutcome =
+        if (Files.isDirectory(deltaTable)) { validate(deltaTable); SpecPassed(id) }
+        else SpecFailed(id, s"read-only spec but no captured table at $deltaTable")
+      try spec match {
+        case _: WriteSpec =>
+          // Triggering the replay reconstructs the table and asserts replay succeeds +
+          // finalVersion == commits.size-1. Rows are checked by the baseline read spec and
+          // per-version metadata by the snapshot spec.
+          val _ = queryTarget; SpecPassed(id)
+        case _: ReadSpec =>
+          val expectedDir = testDir.resolve("expected").resolve(bare)
+          if (writeDerived) { // rows-only against the replayed table
+            ReadCapture.validateFromSpec(spark, queryTarget, expectedDir, specFile, checkMetadata = false)
+            SpecPassed(id)
+          } else readOnly(t => ReadCapture.validateFromSpec(spark, t, expectedDir, specFile))
+        case _: SnapshotSpec =>
+          if (writeDerived) {
+            SnapshotCapture.validateFromSpec(spark, queryTarget, specFile, isWriteValidation = true); SpecPassed(id)
+          } else readOnly(t => SnapshotCapture.validateFromSpec(spark, t, specFile))
+        case _: CdfSpec =>
+          val expectedDir = testDir.resolve("expected").resolve(bare)
+          if (writeDerived) {
+            CdfCapture.validateFromSpec(spark, queryTarget, expectedDir, specFile); SpecPassed(id)
+          } else readOnly(t => CdfCapture.validateFromSpec(spark, t, expectedDir, specFile))
+        case _: CheckpointSpec =>
+          if (writeDerived) {
+            CheckpointCapture.validateFromSpec(spark, queryTarget, specFile)
+            SpecPassed(id)
+          } else readOnly(t => CheckpointCapture.validateFromSpec(spark, t, specFile))
+        case _: CrcSpec =>
+          if (writeDerived) {
+            CrcCapture.validateFromSpec(spark, queryTarget, specFile)
+            SpecPassed(id)
+          } else readOnly(t => CrcCapture.validateFromSpec(spark, t, specFile))
+      } catch {
+        case e: Throwable => SpecFailed(id, e.toString)
       }
     }
+
+    try {
+      outcomes ++= parsed.map { case (f, spec) => validateOne(f, spec) }
+    } finally tempDirs.foreach(td => try FileUtils.deleteDirectory(td.toFile) catch { case NonFatal(_) => })
     ValidationResult(outcomes.toSeq)
   }
 

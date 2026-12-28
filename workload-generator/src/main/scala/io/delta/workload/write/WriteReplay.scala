@@ -17,10 +17,8 @@
 package io.delta.workload.write
 
 import java.nio.file.{Files, Path}
-import java.util.{Collections, UUID}
 
-import org.apache.spark.sql.{Row, SaveMode, SparkSession}
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
+import org.apache.spark.sql.{SaveMode, SparkSession}
 
 import io.delta.workload.deltaharness.{CommitRemoveFile, CommitRequest, DeltaHarness}
 import io.delta.workload.json.WriteSerde
@@ -35,25 +33,28 @@ object WriteReplay {
 
   /** Replay a write spec's commits into a fresh table at `replayTablePath`. */
   def replayInto(
+      spark: SparkSession, testDir: Path, writeSpecFile: Path, replayTablePath: Path): Unit =
+    replayWriteInto(spark, testDir, writeSpecFile, replayTablePath)
+
+  // ===========================================================================
+  // Write-spec replay (reconstruct a fresh table from a write spec's commits)
+  // ===========================================================================
+
+  /** Replay a write spec's commits into a fresh table at `replayTablePath`. */
+  private def replayWriteInto(
       spark: SparkSession, testDir: Path, writeSpecFile: Path, replayTablePath: Path): Unit = {
     val writeSpec = WriteSerde.readWriteSpec(writeSpecFile)
-    require(writeSpec.commits.nonEmpty, s"Empty write spec: $writeSpecFile")
+    val ref = s"delta.`${replayTablePath.toAbsolutePath}`"
     val path = replayTablePath.toAbsolutePath.toString
-    val ref = s"delta.${TableSql.identifier(path)}"
     writeSpec.commits.zipWithIndex.foreach { case (c, idx) =>
       replayCommit(spark, c, idx, ref, path, testDir)
-      val version = DeltaHarness.get.openLog(spark, path).update().version
-      require(version == idx,
-        s"Write commit $idx did not produce exactly one version (got $version): $writeSpecFile")
     }
-  }
-
-  private def nullable(dataType: DataType): DataType = dataType match {
-    case schema: StructType => StructType(schema.fields.map(field =>
-      field.copy(dataType = nullable(field.dataType), nullable = true)))
-    case ArrayType(element, _) => ArrayType(nullable(element))
-    case MapType(key, value, _) => MapType(nullable(key), nullable(value))
-    case other => other
+    // Each commit must map to exactly one version, or ordinal-based remove resolution (which keys
+    // off commit index == table version) silently mis-resolves. Fail loud if replay desynced.
+    val finalVersion = DeltaHarness.get.openLog(spark, path).update().version
+    require(finalVersion == writeSpec.commits.size - 1,
+      s"replay produced ${finalVersion + 1} versions but the write spec has ${writeSpec.commits.size} " +
+        "commits; commit index can no longer be used as the table version")
   }
 
   // ===========================================================================
@@ -74,17 +75,19 @@ object WriteReplay {
     case c: ReplaceTableCommit =>
       // Always replace via AS SELECT: `CREATE OR REPLACE TABLE delta.`path` (cols)` is treated as
       // create-and-validate by Delta; the query path honors the new schema. Data-less = 0 rows.
-      val rows = c.dataFiles.filter(_.nonEmpty) match {
+      val select = c.dataFiles.filter(_.nonEmpty) match {
         case Some(files) =>
-          spark.read.parquet(files.map(file => testDir.resolve(file).toAbsolutePath.toString): _*)
-            .to(nullable(c.schema).asInstanceOf[StructType])
-        case None => spark.createDataFrame(Collections.emptyList[Row](), c.schema)
+          val resolved = files.map(f => testDir.resolve(f).toAbsolutePath.toString)
+          val src = if (resolved.size == 1) s"parquet.`${resolved.head}`"
+            else s"parquet.`${testDir.resolve(SpecLayout.commitDataDir(idx)).toAbsolutePath}`"
+          s"SELECT * FROM $src"
+        case None =>
+          val nulls = c.schema.fields
+            .map(f => s"CAST(NULL AS ${f.dataType.sql}) AS `${f.name}`").mkString(", ")
+          s"SELECT * FROM (SELECT $nulls) WHERE false"
       }
-      val view = "replacement_" + UUID.randomUUID().toString.replace("-", "")
-      rows.createTempView(view)
-      try spark.sql(TableSql.replaceTableAsSelect(tableRef, s"SELECT * FROM $view",
-        c.partitionColumns.getOrElse(Nil), c.properties.getOrElse(Map.empty))).collect()
-      finally spark.catalog.dropTempView(view)
+      spark.sql(TableSql.replaceTableAsSelect(tableRef, select,
+        c.partitionColumns.getOrElse(Nil), c.properties.getOrElse(Map.empty)))
 
     case c: InsertCommit =>
       c.dataFiles.foreach(loadDataFiles(spark, _, tablePath, testDir))
@@ -93,7 +96,7 @@ object WriteReplay {
       spark.sql(s"DELETE FROM $tableRef WHERE ${c.predicate}")
 
     case c: UpdateCommit =>
-      val setClauses = c.set.map { case (k, v) => s"${TableSql.identifier(k)} = $v" }.mkString(", ")
+      val setClauses = c.set.map { case (k, v) => s"`$k` = $v" }.mkString(", ")
       spark.sql(s"UPDATE $tableRef SET $setClauses WHERE ${c.predicate}")
 
     case c: UpdatePropertiesCommit =>

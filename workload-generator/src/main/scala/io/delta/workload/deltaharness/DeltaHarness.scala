@@ -22,7 +22,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.types.StructType
 
 import io.delta.workload.log.DeletionVector
-import io.delta.workload.model.{AddDomainMetadata, AppTxn, SpecError}
+import io.delta.workload.model.{AddDomainMetadata, AppTxn}
 
 /**
  * A remove-file action (tombstone) for a low-level commit, by in-table `path`. The implementation
@@ -62,9 +62,6 @@ case class CommitRequest(
  * `-Dio.delta.workload.harness=<fully-qualified-class-name>`.
  */
 trait DeltaHarness {
-  /** A newer engine may diagnose the same corruption at a different stage of a read. */
-  def matchesLegacyError(expected: SpecError, cause: Throwable): Boolean = false
-
   /**
    * Open a log view at `tablePath`. Implementations MUST clear any internal
    * DeltaLog cache before returning — consumers always see a fresh view.
@@ -152,7 +149,6 @@ trait ResolvedSnapshot {
 
   /** Active set-transaction entries. */
   def setTransactions: Seq[AppTxn]
-  def transactionLastUpdated(appId: String): Option[Long] = None
 }
 
 // Neutral typed view of a snapshot's protocol + metadata. SPI-side types (no dependency on

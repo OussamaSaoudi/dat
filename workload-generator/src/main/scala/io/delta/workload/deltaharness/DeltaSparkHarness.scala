@@ -188,7 +188,4 @@ private class DeltaSparkResolvedSnapshot(inner: DeltaSnapshot) extends ResolvedS
 
   override def setTransactions: Seq[AppTxn] =
     inner.setTransactions.toSeq.map(t => AppTxn(t.appId, t.version))
-
-  override def transactionLastUpdated(appId: String): Option[Long] =
-    inner.setTransactions.find(_.appId == appId).flatMap(_.lastUpdated)
 }

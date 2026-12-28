@@ -29,10 +29,10 @@ import io.delta.workload.model.CrcSpec
  */
 object CrcCapture {
 
-  /** A requested CRC must exist at the captured version. */
+  /** @return `Some(specPath)` if a `.crc` was present and a spec emitted, `None` if none exists. */
   def capture(
       spark: SparkSession, testId: String, tablePath: Path, specsDir: Path,
-      version: Long, name: String): Path = {
+      version: Long, name: String): Option[Path] = {
 
     val specName = s"${testId}_$name"
     require(crcFileExists(tablePath, version),
@@ -40,7 +40,7 @@ object CrcCapture {
     val specPath = specsDir.resolve(s"$specName.json")
     JsonUtil.writeSpec(specPath, CrcSpec(version))
     println(s"  CRC captured: $specName (version=$version)")
-    specPath
+    Some(specPath)
   }
 
   /** Assert a `.crc` exists at the spec's version. Its contents are validated by the engine's on-read
@@ -55,5 +55,5 @@ object CrcCapture {
   }
 
   private def crcFileExists(tablePath: Path, version: Long): Boolean =
-    Files.isRegularFile(tablePath.resolve("_delta_log").resolve(f"$version%020d.crc"))
+    Files.exists(tablePath.resolve("_delta_log").resolve(f"$version%020d.crc"))
 }

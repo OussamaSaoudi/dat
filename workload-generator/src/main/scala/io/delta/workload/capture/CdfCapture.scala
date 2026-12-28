@@ -18,13 +18,15 @@ package io.delta.workload.capture
 
 import java.nio.file.{Files, Path}
 
+import scala.util.control.NonFatal
+
 import org.apache.commons.io.FileUtils
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 
 import io.delta.workload.deltaharness.DeltaHarness
 import io.delta.workload.engine.{RowComparison, SnapshotResolver, SpecOutcome}
 import io.delta.workload.json.JsonUtil
-import io.delta.workload.model.{CdfExpected, CdfSpec, Failed, Succeeded}
+import io.delta.workload.model.{CdfExpected, CdfSpec, Failed, SpecError, SpecExpectation, Succeeded}
 
 object CdfCapture {
 
@@ -48,7 +50,7 @@ object CdfCapture {
     Files.createDirectories(expectedDir)
     val specPath = specsDir.resolve(s"$specName.json")
 
-    val expectation = SpecOutcome.captureExpectation[CdfExpected] {
+    val expectation: SpecExpectation[CdfExpected] = try {
       var df = buildReader(spark, tablePath, startVersion, endVersion,
         startTimestamp, endTimestamp)
       df = SnapshotResolver.applyFilters(df, predicate, columns)
@@ -56,13 +58,17 @@ object CdfCapture {
       // it is dropped because on non-ICT tables it is the commit file's mtime (not reproducible).
       df = df.drop("_commit_timestamp")
       df = df.cache()
+      val count = df.count()
+
       try {
-        val count = df.count()
         writeExpectedData(expectedDir, df)
         Succeeded(CdfExpected(count))
       } finally {
         df.unpersist()
       }
+    } catch {
+      case NonFatal(e) =>
+        Failed(SpecError(SpecOutcome.extractErrorCode(e), Option(e.getMessage).getOrElse("")))
     }
 
     expectError.foreach { expected =>
@@ -106,14 +112,19 @@ object CdfCapture {
     def reader = SnapshotResolver.applyFilters(
       buildReader(spark, tablePath, spec.startVersion, spec.endVersion,
         spec.startTimestamp, spec.endTimestamp),
-      spec.predicate, spec.columns)
+      spec.predicate, spec.columns).drop("_commit_timestamp")
 
     SpecOutcome.compareExpectation(spec.expectation, specName) {
-      reader.rdd.count()
-      None
-    } { expected =>
-      RowComparison.validateGolden(reader, expectedDir, specName, expected.rowCount,
-        spec.columns, cdf = true)
+      SpecOutcome.runErrorCode {
+        reader.write.format("noop").mode("overwrite").save()
+        None
+      }
+    } { _ =>
+      val expectedDataPath = expectedDir.resolve("expected_data")
+      require(Files.exists(expectedDataPath),
+        s"Validation FAILED for $specName: expected_data is missing")
+      RowComparison.assertRowsEqual(
+        spark.read.parquet(expectedDataPath.toString), reader, specName)
     }
   }
 

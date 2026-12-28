@@ -84,7 +84,7 @@ object SnapshotCapture {
   /**
    * Validate a snapshot spec against the table at `tablePath`. When `isWriteValidation` is true the
    * table is a replayed, write-derived one: the per-table identifiers a replay mints fresh
-   * (`id`/`createdTime`, schema column-mapping ids, and
+   * (`id`/`name`/`description`/`createdTime`, schema column-mapping ids, and
    * `delta.columnMapping.maxColumnId`) are excluded, and everything else must still match. When
    * false (the default; the captured read-only table is the very one the spec was read from) every
    * field is compared exactly.
@@ -99,45 +99,19 @@ object SnapshotCapture {
         tablePath.toString, spec.query.version, spec.query.timestamp)
 
     SpecOutcome.compareExpectation(spec.expectation, specName) {
-      val snapshot = resolve
-      if (snapshot.version < 0) Some("DELTA_TABLE_NOT_FOUND") else {
-        snapshot.snapshot
-        None
+      // Mirror capture's error-code derivation: version < 0 -> table-not-found code, a thrown
+      // exception -> its extracted code; None means the snapshot resolved (success).
+      SpecOutcome.runErrorCode {
+        if (resolve.version < 0) Some("DELTA_TABLE_NOT_FOUND") else None
       }
     } { exp =>
       val resolved = resolve
       val live = resolved.snapshot
       assertMatches(exp.protocol, live.protocol,
         exp.metadata, live.metadata, isWriteValidation, specName)
-      exp.setTransactions.foreach(requireTxnSubset(specName, _, resolved.setTransactions))
-      exp.domainMetadata.foreach(requireDomainMetadataEqual(specName, _, resolved.domainMetadata))
-    }
-  }
-
-  private[workload] def validateAction(
-      spark: SparkSession, table: Path, spec: ActionSpec, replay: Boolean): Unit = {
-    def resolve = SnapshotResolver.resolveSnapshot(spark, DeltaHarness.get.openLog(spark, table.toString),
-      table.toString, spec.query.version, spec.query.timestamp)
-    SpecOutcome.compareExpectation(spec.expectation, spec.`type`) {
-      if (spec.`type` == "txn") resolve.setTransactions else resolve.domainMetadata
-      None
-    } { expected =>
-      val snapshot = resolve
-      expected match {
-        case TransactionResult(appId, version, lastUpdated) =>
-          val txns = snapshot.setTransactions
-          require(txns.contains(AppTxn(appId, version)),
-            s"Missing transaction $appId at version $version; available: ${txns.mkString(", ")}")
-          lastUpdated.foreach { time =>
-            val actual = snapshot.transactionLastUpdated(appId)
-            require(actual.exists(value => replay || value == time),
-              s"Transaction $appId: expected lastUpdated $time, got $actual")
-          }
-        case DomainResult(domain, configuration, removed) =>
-          val domains = snapshot.domainMetadata
-          require(!removed && domains.contains(AddDomainMetadata(domain, configuration)),
-            s"Expected domain $expected; active domains: ${domains.mkString(", ")}")
-      }
+      requireTxnSubset(specName, exp.setTransactions.getOrElse(Seq.empty), resolved.setTransactions)
+      requireDomainMetadataEqual(specName, exp.domainMetadata.getOrElse(Seq.empty),
+        resolved.domainMetadata)
     }
   }
 
@@ -150,10 +124,8 @@ object SnapshotCapture {
     def requireEq(field: String, exp: Any, act: Any): Unit =
       require(exp == act, s"snapshot '$name': $field mismatch (expected $exp, got $act)")
 
-    val protocol = expProtocol.copy(
-      readerFeatures = expProtocol.readerFeatures.filter(_.nonEmpty).map(_.sorted),
-      writerFeatures = expProtocol.writerFeatures.filter(_.nonEmpty).map(_.sorted))
-    requireEq("protocol", protocol, ProtocolInfo.from(actProtocol))
+    // ProtocolInfo.from sorts features and drops empties, so equality treats them as sets.
+    requireEq("protocol", expProtocol, ProtocolInfo.from(actProtocol))
     requireEq("format", expMeta.format, actMeta.format)
     requireEq("partitionColumns", expMeta.partitionColumns, actMeta.partitionColumns)
 
@@ -168,10 +140,10 @@ object SnapshotCapture {
     val cfgKeys = if (isWriteValidation) NonReproducibleConfigKeys else Set.empty[String]
     requireEq("configuration", expMeta.configuration -- cfgKeys, actMeta.configuration -- cfgKeys)
 
-    requireEq("name", expMeta.name, actMeta.name)
-    requireEq("description", expMeta.description, actMeta.description)
     if (!isWriteValidation) {
       requireEq("id", expMeta.id, actMeta.id)
+      requireEq("name", expMeta.name, actMeta.name)
+      requireEq("description", expMeta.description, actMeta.description)
       requireEq("createdTime", expMeta.createdTime, actMeta.createdTime)
     }
   }

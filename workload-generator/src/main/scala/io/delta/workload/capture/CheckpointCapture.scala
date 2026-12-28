@@ -62,10 +62,9 @@ object CheckpointCapture {
   /** True iff a checkpoint file (`<version>.checkpoint*`) exists in `_delta_log`. */
   private def checkpointFileExists(tablePath: Path, version: Long): Boolean = {
     val logDir = tablePath.resolve("_delta_log")
-    val prefix = f"$version%020d.checkpoint."
+    val prefix = f"$version%020d.checkpoint"
     val stream = Files.list(logDir)
-    try stream.iterator().asScala.exists(file =>
-      file.getFileName.toString.startsWith(prefix) && Files.isRegularFile(file))
+    try stream.iterator().asScala.exists(_.getFileName.toString.startsWith(prefix))
     finally stream.close()
   }
 }

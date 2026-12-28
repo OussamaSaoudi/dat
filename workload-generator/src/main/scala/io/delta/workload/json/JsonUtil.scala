@@ -23,7 +23,6 @@ import scala.collection.JavaConverters._
 import com.fasterxml.jackson.core.{JsonGenerator, JsonParser}
 import com.fasterxml.jackson.databind.{DeserializationContext, DeserializationFeature, JsonDeserializer, JsonNode, JsonSerializer, ObjectMapper, SerializationFeature, SerializerProvider}
 import com.fasterxml.jackson.databind.module.SimpleModule
-import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.spark.sql.types.{DataType, StructType}
 
@@ -97,18 +96,6 @@ private[workload] class ReadSpecDeserializer extends SpecDeserializer[ReadSpec] 
         SpecExpectationJson.optText(n, "predicate"), SpecExpectationJson.optStrings(n, "columns")),
       SpecExpectationJson.read(n, classOf[ReadResult]))
 }
-private[workload] class ActionSpecDeserializer extends SpecDeserializer[ActionSpec] {
-  override protected def fromNode(node: JsonNode): ActionSpec = {
-    val kind = node.required("type").asText()
-    val query = SnapshotQuery(SpecExpectationJson.optLong(node, "version"),
-      SpecExpectationJson.optText(node, "timestamp"))
-    val expectation = kind match {
-      case "txn" => SpecExpectationJson.read(node, classOf[TransactionResult])
-      case "domain_metadata" => SpecExpectationJson.read(node, classOf[DomainResult])
-    }
-    ActionSpec(kind, query, expectation)
-  }
-}
 private[workload] class SnapshotSpecSerializer extends SpecSerializer[SnapshotSpec] {
   override def serialize(s: SnapshotSpec, g: JsonGenerator, p: SerializerProvider): Unit =
     SpecExpectationJson.writeEnvelope(g, s.`type`, s.query.version, s.query.timestamp, s.expectation) {}
@@ -175,22 +162,18 @@ object JsonUtil {
   }
 
   private val prettyWriter = mapper.writerWithDefaultPrettyPrinter()
-  private val casePath = "{{DAT_CORPUS_PATH}}/"
-
-  private def relocateError(json: JsonNode, from: String, to: String): Boolean = {
-    val error = json.path("error")
-    val message = error.path("errorMessage").asText("")
-    if (!message.contains(from)) return false
-    error.asInstanceOf[ObjectNode].put("errorMessage", message.replace(from, to))
-    true
-  }
 
   /** Write a spec, recording relocatable error paths for specs under a corpus case directory. */
   def writeSpec(path: Path, spec: Any): Unit = {
     val json = mapper.valueToTree[JsonNode](spec)
-    if (path.getParent.getFileName.toString == "specs") {
+    val error = json.path("error")
+    if (path.getParent.getFileName.toString == "specs" && error.has("errorMessage")) {
       val directory = path.getParent.getParent
-      if (relocateError(json, directory.toAbsolutePath.toString + "/", casePath)) {
+      val prefix = directory.toAbsolutePath.toString + "/"
+      val message = error.path("errorMessage").asText()
+      if (message.contains(prefix)) {
+        error.asInstanceOf[com.fasterxml.jackson.databind.node.ObjectNode]
+          .put("errorMessage", message.replace(prefix, "{{DAT_CORPUS_PATH}}/"))
         val manifest = directory.resolve(".dat-paths.json")
         val existing = if (Files.exists(manifest))
           mapper.readValue(Files.readAllBytes(manifest), classOf[Array[String]]).toSeq
@@ -203,14 +186,9 @@ object JsonUtil {
   }
 
 
-  /** Generation validates the portable spec before archive extraction resolves its paths. */
-  def readSpecAs[T](path: Path, cls: Class[T]): T = {
-    val json = mapper.readTree(path.toFile)
-    if (path.toAbsolutePath.getParent.getFileName.toString == "specs") {
-      relocateError(json, casePath, path.toAbsolutePath.getParent.getParent.toString + "/")
-    }
-    mapper.treeToValue(json, cls)
-  }
+  /** Deserialize a spec file as the given concrete type; call sites pass `classOf[...]`. */
+  def readSpecAs[T](path: Path, cls: Class[T]): T =
+    mapper.readValue(Files.readAllBytes(path), cls)
 
   /** Deserialize any spec by its `type` tag into the sealed [[Spec]]. */
   def readSpec(path: Path): Spec = readSpecAs(path, classOf[Spec])
